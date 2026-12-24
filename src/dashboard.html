@@ -1,0 +1,54 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquidity lab · Systemic risk</title>
+<style>
+body{background:#f2f5fa;color:#132948;font:16px system-ui;margin:3vw auto;padding:0 4vw;max-width:1400px}
+h1{font-size:clamp(28px,4vw,50px);letter-spacing:-.045em;margin:.2em 0}
+p{color:#506078}nav,label{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+select{font:inherit;padding:8px;background:white;border:1px solid #b4c1d2;border-radius:6px;color:inherit}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:18px;margin-top:20px}
+section{min-width:0;background:white;border:1px solid #dde6ee;border-radius:14px;padding:16px}
+h2{font-size:18px;margin:0 0 10px}article{height:320px}
+</style>
+<script>__PLOTLY__</script>
+<h1>Liquidity & systemic risk</h1>
+<p>Two collateral markets · 400 borrowers · 60 one-minute intervals · normalized USD prices</p>
+<nav><label>Scenario<select id="scenario"><option>Crash</option><option>Jump</option></select></label>
+<label>Path seed<select id="seed"></select></label>
+<label>Mechanism<select id="policy"></select></label></nav>
+<main>
+<section><h2>Liquidation spiral · ETH</h2><article id="price"></article></section>
+<section><h2>Borrower exits & cumulative shortfall</h2><article id="risk"></article></section>
+<section><h2>Mechanism means · all 12 paths</h2><select aria-label="Metric" id="metric"></select><article id="compare"></article></section>
+<section><h2>ETH liquidity by tick</h2><p>Dashed line marks the final spot tick.</p><article id="depth"></article></section>
+</main>
+<script>
+const data=__DATA__, el=id=>document.getElementById(id);
+const options=(id,items)=>items.forEach(([k,label])=>el(id).add(new Option(label,k)));
+options("seed",Array.from({length:12},(_,i)=>[i,i]));
+el("seed").value=3;
+options("policy",[...new Set(data.summary.map(r=>r.policy))].map(k=>[k,k]));
+options("metric",Object.entries(data.metrics));
+function plot(id,traces,extra={}){
+ Plotly.react(id,traces,{margin:{l:64,t:12,b:55,r:55},font:{family:"system-ui",color:"#314760"},
+ legend:{orientation:"h",y:-.22},colorway:data.colors,...extra},{responsive:true,displaylogo:false});
+}
+function draw(){
+ const scenario=el("scenario").value, metric=el("metric").value;
+ const rows=data.waves.filter(r=>r.scenario===scenario && r.policy===el("policy").value && r.seed===+el("seed").value);
+ const trace=(key,name)=>({x:rows.map(r=>r.minute),y:rows.map(r=>r[key]),name,mode:"lines+markers",marker:{size:4},
+ customdata:rows.map(r=>r.wave),hovertemplate:"Minute %{x} · wave %{customdata}<br>%{y:.5f}"});
+ plot("price",[trace("external","External"),trace("spot","AMM")],{xaxis:{title:"Minute"}});
+ plot("risk",[trace("closed","Closed"),{...trace("debt","Shortfall ($)"),yaxis:"y2"}],
+ {yaxis2:{overlaying:"y",side:"right",rangemode:"tozero"},xaxis:{title:"Minute"}});
+ const means=data.summary.filter(r=>r.scenario===scenario);
+ plot("compare",[{type:"bar",x:means.map(r=>r.policy),y:means.map(r=>r[metric]),marker:{color:data.colors}}]);
+ const ticks=[...new Set(data.bands.flatMap(([a,b])=>[a,b]))].sort((a,b)=>a-b);
+ const spot=Math.floor(Math.log(rows.at(-1).spot)/Math.log(1.0001));
+ plot("depth",[{x:ticks,y:ticks.map(t=>data.bands.reduce((sum,[a,b,L])=>sum+(a<=t&&t<b?L:0),0)),
+ mode:"lines",line:{shape:"hv"},fill:"tozeroy",name:"Liquidity"}],
+ {xaxis:{title:"Tick"},shapes:[{type:"line",x0:spot,x1:spot,yref:"paper",y0:0,y1:1,line:{dash:"dash",color:"#c35722"}}]});
+}
+document.querySelectorAll("select").forEach(s=>s.onchange=draw);
+draw();
+</script></html>

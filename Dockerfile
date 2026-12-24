@@ -1,0 +1,8 @@
+FROM python:3.11-slim
+WORKDIR /lab
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY src src
+COPY tests tests
+COPY PAPER.md .
+CMD ["python","-m","src.report"]

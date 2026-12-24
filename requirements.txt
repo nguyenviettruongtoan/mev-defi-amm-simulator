@@ -1,0 +1,4 @@
+matplotlib==3.10.9
+plotly==5.24.1
+pytest==8.4.2
+hypothesis==6.140.3
