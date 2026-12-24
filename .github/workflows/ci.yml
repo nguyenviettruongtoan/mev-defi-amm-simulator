@@ -10,6 +10,13 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
+      - name: Check GitHub language exclusions and published dashboard size
+        run: |
+          for page in src/dashboard.html reports/dashboard.html; do
+            test "$(git check-attr linguist-generated -- "$page")" = "$page: linguist-generated: true"
+            test "$(git check-attr linguist-detectable -- "$page")" = "$page: linguist-detectable: false"
+          done
+          test "$(wc -c < reports/dashboard.html)" -lt 300000
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'

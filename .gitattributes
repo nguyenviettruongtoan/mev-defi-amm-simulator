@@ -1,2 +1,4 @@
 reports/*.html linguist-generated=true
 src/*.html linguist-generated=true
+reports/*.html linguist-detectable=false
+src/*.html linguist-detectable=false
