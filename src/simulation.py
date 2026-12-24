@@ -1,21 +1,27 @@
 import csv
+import gzip
+import json
+import os
+from decimal import localcontext
+from concurrent.futures import ProcessPoolExecutor
+from src.experiment import Flight, Oracle, ORACLES
 import math
 import random
 from pathlib import Path
 from src.amm import Pool, D, ZERO, ONE
-from src.lending import Loan, unwind
+from src.lending import Loan, RiskBook, unwind
 from src.mechanisms import POLICIES, align, fee, batch
 from src.mev import sandwich, lvr, diffusion_rate
 
 BANDS = [(-60000, 30000, 1500000), (-7000, 4000, 900000), (-1800, 1800, 1200000)]
 ASSETS = ("ETH", "BTC")
-SCENARIOS = ("Jump", "Crash")
+SCENARIOS = ("Jump", "Crash", "Extreme")
 
 
-def market():
+def market(scale=ONE):
     pool = Pool()
     for i, band in enumerate(BANDS):
-        pool.mint(i, *band)
+        pool.mint(i, *band[:2], band[2] * scale)
     return pool
 
 
@@ -34,21 +40,32 @@ def path(rng, scenario):
                 for _ in ASSETS
             ]
         )
+    if scenario == "Extreme":
+        for i in range(2):
+            steps[39][i] += math.log(0.68)
+    endpoint = {"Crash": 0.6, "Extreme": 0.4}.get(scenario)
     drift = [
-        (math.log(0.6) - sum(x[i] for x in steps)) / 60 if scenario == "Crash" else 0
+        (math.log(endpoint) - sum(x[i] for x in steps)) / 60 if endpoint else 0
         for i in range(2)
     ]
     prices = [ONE, ONE]
     for minute, step in enumerate(steps, 1):
         prices = [p * number(math.exp(dx + d)) for p, dx, d in zip(prices, step, drift)]
-        if minute == 60 and scenario == "Crash":
-            prices = [D(".6")] * 2
+        if minute == 60 and endpoint:
+            prices = [number(endpoint)] * 2
         yield dict(zip(ASSETS, prices))
 
 
-def run(seed, scenario, policy):
+def run(seed, scenario, policy, oracle="Spot", flight=False, cache=None):
+    if scenario not in SCENARIOS or policy not in POLICIES:
+        raise ValueError("unknown treatment")
+    identity = dict(
+        seed=seed, scenario=scenario, policy=policy, oracle=oracle, flight=int(flight)
+    )
+    feed = Oracle(oracle, ASSETS)
+    scale = D(".4") if scenario == "Extreme" else ONE
     rng = random.Random(seed)
-    pools = {k: market() for k in ASSETS}
+    pools = {k: market(scale) for k in ASSETS}
     loans = []
     for _ in range(400):
         value = D(rng.randint(700, 2200))
@@ -62,15 +79,23 @@ def run(seed, scenario, policy):
     initial = sum(
         pos.value(ONE) for pool in pools.values() for pos in pool.positions.values()
     )
+    book = RiskBook(loans)
+    exits = Flight(initial)
     old = dict.fromkeys(ASSETS, ONE)
     variance = dict.fromkeys(ASSETS, ZERO)
     losses = {}
     theory = {}
     arb = attack = slip = volume = bad = ZERO
-    count = 0
+    count = secondary = max_waves = 0
     history = []
     for minute, marks in enumerate(path(rng, scenario), 1):
         sell_fees = {}
+        loss_before = sum(losses.values())
+        previous_fees = {
+            (k, i): (p.fee_x, p.fee_y)
+            for k, pool in pools.items()
+            for i, p in pool.positions.items()
+        }
         for k, pool in pools.items():
             mark = marks[k]
             ret = mark / old[k] - 1
@@ -88,18 +113,50 @@ def run(seed, scenario, policy):
                 )
             arb += align(pool, mark, fees)
             x, y = D(rng.randint(1000, 20000)), D(rng.randint(1000, 20000))
-            if policy == "Batch":
-                received_y, received_x = batch(pool, x, y)
+            # Cache only inside a fixed seed/scenario/policy. At a given minute,
+            # orders, marks and fees are common. Fees already earned never affect quotes.
+            state = (
+                seed,
+                scenario,
+                policy,
+                minute,
+                k,
+                pool.s,
+                pool.positions[0].liquidity,
+            )
+            if cache is not None and state in cache:
+                received_y, received_x, profit_delta, pool.s, credits = cache[state]
+                for pos, (fx, fy) in zip(pool.positions.values(), credits):
+                    pos.fee_x += fx
+                    pos.fee_y += fy
+                attack += profit_delta
             else:
-                fills = []
-                for side, size in [(True, x), (False, y)]:
-                    args = (pool, side, fees[side], size, D(".008"), D(15000))
-                    profit, _, fill = sandwich(
-                        *args, execute=True, back_fee=fees[not side]
+                before = attack
+                balances = [(p.fee_x, p.fee_y) for p in pool.positions.values()]
+                if policy == "Batch":
+                    received_y, received_x = batch(pool, x, y)
+                else:
+                    fills = []
+                    for side, size in [(True, x), (False, y)]:
+                        args = (pool, side, fees[side], size, D(".008"), D(15000))
+                        profit, _, fill = sandwich(
+                            *args, execute=True, back_fee=fees[not side]
+                        )
+                        attack += profit * (mark if side else ONE)
+                        fills.append(fill)
+                    received_y, received_x = fills
+                if cache is not None:
+                    credits = [
+                        (pos.fee_x - fx, pos.fee_y - fy)
+                        for pos, (fx, fy) in zip(pool.positions.values(), balances)
+                    ]
+                    cache[state] = (
+                        received_y,
+                        received_x,
+                        attack - before,
+                        pool.s,
+                        credits,
                     )
-                    attack += profit * (mark if side else ONE)
-                    fills.append(fill)
-                received_y, received_x = fills
             slip += x * mark + y - received_y - received_x * mark
             volume += x * mark + y
             arb += align(pool, mark, fees)
@@ -107,13 +164,13 @@ def run(seed, scenario, policy):
         def record(wave):
             history.append(
                 dict(
-                    seed=seed,
-                    scenario=scenario,
-                    policy=policy,
+                    **identity,
                     minute=minute,
                     wave=wave,
                     external=marks["ETH"],
                     spot=spots["ETH"],
+                    oracle_eth=(fix or spots)["ETH"],
+                    depth=pools["ETH"].positions[0].liquidity,
                     btc=spots["BTC"],
                     closed=count,
                     debt=bad,
@@ -121,26 +178,36 @@ def run(seed, scenario, policy):
             )
 
         spots = {k: p.price for k, p in pools.items()}
+        fix = feed.quote(spots)
         record(0)
-        for wave, (n, loss, spots) in enumerate(unwind(loans, pools, sell_fees), 1):
+        for wave, (n, loss, spots) in enumerate(
+            unwind(book, pools, sell_fees, fix, marks), 1
+        ):
+            if wave > 1:
+                secondary += n
+            max_waves = max(wave, max_waves)
             count += n
             bad += loss
             record(wave)
+        feed.close(pools)
+        if flight:
+            earned = ZERO
+            for (k, i), (fx, fy) in previous_fees.items():
+                pos = pools[k].positions[i]
+                earned += (pos.fee_x - fx) * marks[k] + pos.fee_y - fy
+            exits.observe(minute, earned - (sum(losses.values()) - loss_before), pools)
         old = marks
     fees_total = nav = ZERO
     positions = []
     for k, pool in pools.items():
         for i, pos in pool.positions.items():
             key = f"{k}-{i}"
-            x, y = pos.balances(pool.s)
-            income = pos.fee_x * marks[k] + pos.fee_y
+            income, wealth = exits.wealth(key, pos, pool.s, marks[k])
             fees_total += income
-            nav += x * marks[k] + y + income
+            nav += wealth
             positions.append(
                 dict(
-                    seed=seed,
-                    scenario=scenario,
-                    policy=policy,
+                    **identity,
                     lp=key,
                     fees=income,
                     lvr=losses[key],
@@ -150,9 +217,13 @@ def run(seed, scenario, policy):
     loss = sum(losses.values())
     return (
         dict(
-            seed=seed,
-            scenario=scenario,
-            policy=policy,
+            **identity,
+            healthy=book.healthy_exits,
+            secondary=secondary,
+            max_waves=max_waves,
+            exit_minute=exits.minute,
+            exited=int(bool(exits.minute)),
+            default=int(bad > 0),
             net_bp=(fees_total - loss) * 10000 / initial,
             nav_pct=(nav / initial - 1) * 100,
             slip_bp=slip * 10000 / volume,
@@ -169,22 +240,78 @@ def run(seed, scenario, policy):
     )
 
 
-def generate(seeds=12):
-    groups = [[], [], []]
-    for scenario in SCENARIOS:
-        for seed in range(seeds):
-            for policy in POLICIES:
-                summary, history, positions = run(seed, scenario, policy)
-                groups[0].append(summary)
-                groups[1].extend(history)
-                groups[2].extend(positions)
-    Path("reports").mkdir(exist_ok=True)
-    for name, rows in zip(("runs", "waves", "positions"), groups):
-        with open(f"reports/{name}.csv", "w") as file:
-            writer = csv.DictWriter(file, fieldnames=rows[0])
-            writer.writeheader()
-            writer.writerows(rows)
-    return groups
+def matched(args):
+    cache = {}
+    with localcontext() as ctx:
+        ctx.prec = 32
+        return [
+            run(*args, oracle, flight, cache)
+            for oracle in ORACLES
+            for flight in (False, True)
+        ]
+
+
+def trajectory(waves):
+    # Integer quantization for display only. Full summary statistics use Decimal output.
+    return [
+        [
+            w["minute"],
+            w["wave"],
+            *[round(w[k] * 100000) for k in ("external", "spot", "oracle_eth")],
+            int(w["depth"]),
+            w["closed"],
+            round(w["debt"] * 100),
+        ]
+        for w in waves
+    ]
+
+
+def generate(seeds=100):
+    from contextlib import ExitStack
+
+    jobs = [
+        (seed, scenario, policy)
+        for scenario in SCENARIOS
+        for seed in range(seeds)
+        for policy in POLICIES
+    ]
+    out = Path("reports")
+    out.mkdir(exist_ok=True)
+    writers = {}
+    paths = {}
+    with ExitStack() as files, ProcessPoolExecutor(
+        max_workers=min(8, os.cpu_count() or 1)
+    ) as workers:
+        for index, group in enumerate(workers.map(matched, jobs)):
+            for row, waves, positions in group:
+                key = f"{row['seed']}/{row['policy']}/{row['oracle']}/{row['flight']}"
+                paths[key] = trajectory(waves)
+                # Full endpoint panel, per-LP records and one preselected illustrative trajectory.
+                for name, records in (
+                    ("runs", [row]),
+                    ("waves", waves if row["seed"] == 3 else []),
+                    ("positions", positions),
+                ):
+                    if not records:
+                        continue
+                    if name not in writers:
+                        file = files.enter_context(
+                            (out / f"{name}.csv").open("w", newline="")
+                        )
+                        writers[name] = csv.DictWriter(
+                            file, fieldnames=records[0], lineterminator="\n"
+                        )
+                        writers[name].writeheader()
+                    writers[name].writerows(records)
+            if (index + 1) % (len(POLICIES) * seeds) == 0:
+                scenario = jobs[index][1]
+                raw = json.dumps(paths, separators=(",", ":")).encode()
+                (out / f"{scenario}.json.gz").write_bytes(
+                    gzip.compress(raw, compresslevel=5, mtime=0)
+                )
+                paths.clear()
+            if index % 100 == 0:
+                print(index, len(jobs), flush=True)
 
 
 if __name__ == "__main__":

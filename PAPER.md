@@ -1,4 +1,4 @@
-# Liquidity concentration, execution priority and forced sales
+# Liquidity concentration, execution priority and forced sales · v2
 
 ## Design
 
@@ -12,7 +12,7 @@ $$x=L(1/t-1/b),\quad y=L(t-a),\quad (x+L/b)(y+La)=L^2.$$
 
 A price increase consumes $L(s'-s)$ net Y and releases $L(1/s-1/s')$ X. A decrease reverses those changes. The active depth sums all positions containing the next open segment. At an endpoint a downward move includes the upper boundary and an upward move includes the lower. For gross input $q$ and retained fraction $g=1-f$, update $s'=s+gq/L$ for Y input or $1/s'=1/s+gq/L$ for X input. Clip at the next initialized tick, recompute depth and continue with unspent input. A segment credits $fqL_i/L$ in input tokens to each active LP. Principal changes and credits exactly offset external token flows in real arithmetic. Minting deposits the clamped amounts. Burning redeems proportional principal and collects fees.
 
-The model uses continuous token units with 72 significant decimal digits. Tests compare each token separately with absolute tolerance $10^{-57}$ on generated fixtures. Solidity integer rounding, gas, protocol fees and traversing empty liquidity gaps are outside the specification. An order that cannot fill across contiguous depth fails before commit.
+Reference calculations use continuous token units with 72 significant decimal digits. Tests compare each token separately with absolute tolerance $10^{-57}$ on generated fixtures. Solidity integer rounding, gas, protocol fees and traversing empty liquidity gaps are outside the specification. An order that cannot fill across contiguous depth fails before commit.
 
 ## Loss versus rebalancing
 
@@ -42,7 +42,7 @@ Batch clears both orders simultaneously. Express the side with excess value at s
 
 Each of 400 accounts starts with 700–2,200 units of collateral value, ETH weight uniform from 10% to 90%, BTC for the rest and USD debt at a uniform initial LTV from 38% to 76%. At AMM marks $P_i$, $C=\sum c_iP_i$, LTV is $D/C$ and health is $0.82C/D$. When health falls below one, a protocol backstop seizes fraction $\min(1,1.05D/C)$ across assets. It sells the wave's pooled quantities through the live AMMs and allocates cash pro rata by asset. Cash above debt funds the liquidation incentive. Positive unpaid debt is written off immediately. A full close removes each affected account. Reprice survivors and repeat until healthy, at most 400 nonempty rounds. This stylized backstop accepts losses and uses instantaneous spot oracles. Delayed oracles, interest and partial close factors would change propagation.
 
-Both markets start at one. Liquidity is 1.5 million on ticks [−60000,30000], 0.9 million on [−7000,4000] and 1.2 million on [−1800,1800]. Seeds 0–11 each supply 60 one-minute log increments per asset
+Both markets start at one. Liquidity is 1.5 million on ticks [−60000,30000], 0.9 million on [−7000,4000] and 1.2 million on [−1800,1800]. Seeds 0–99 each supply 60 one-minute log increments per asset
 
 $$-0.008^2/2+0.008(0.8Z_t+0.6Z_{i,t})+I_tJ_t.$$
 
@@ -50,34 +50,113 @@ The normals are independent standard draws, $I$ is a shared Bernoulli event with
 
 Each minute updates marks, aligns pools, executes one gross X sale then one gross Y buy per market (independent uniform integers 1,000–20,000) or their batch, aligns again and finally liquidates without intervening arbitrage. Execution cost is external value in less external value out divided by gross marked trader input in bp. MEV sums external arbitrage and ordering profits in USD. Transfers overlap across metrics and should not be summed as independent social costs.
 
-## Arithmetic means across 12 paths per cell
+### v2 treatment design
+
+We pair seeds 0–99 across all policy, oracle and withdrawal choices. A seed fixes the 400 initial loans, Gaussian increments, jump draws and incoming orders. Three scenarios, four mechanisms, three oracles and two flight rules give 72 cells with 100 independent paths per cell. There are 7,200 market hours and 43,200 LP records. Reusing the same draws within a seed is deliberate. A borrower, minute or LP is never treated as an independent path.
+
+Extreme scales every initial liquidity band to 40% of the reference depth. Minute 40 adds a common log shock $\log(0.68)$ before imposing the endpoint constraint. For both conditioned paths we add $(\log P_{60}-\sum_t r_t)/60$ to each raw log increment of each asset, targeting 0.60 in Crash and 0.40 in Extreme. The minute-40 realized change also includes diffusion, jumps and drift correction. The depth and discontinuity change together in Extreme, so cross-scenario differences cannot identify their separate effects. Depth was selected in pilot runs to produce stressed liquidation at the shock.
+
+**Oracle eligibility.** Spot uses current AMM marks after each sale. A window of length $w$ uses the arithmetic mean of the current pre-liquidation mark and the preceding $w-1$ post-liquidation minute closes, padded with one before minute one. Freeze this TWAP through the minute. All arms size seizure at the current executable pool spot before each wave, so changing an oracle affects eligibility while the collateral sizing rule stays fixed. Loan thresholds use both assets. Eligibility remains frozen under TWAP, hence zero secondary rounds in a minute follows mechanically. Delayed sales may propagate through future oracle closes. We therefore also count accounts with health at least one at contemporaneous external marks when closed, a proxy for premature sales. Secondary closures count borrowers closed in rounds two and later. These two counts can overlap. Here realized bad debt means the gross backstop deficit on the seized tranche at settlement, with no later recourse. Residual collateral returns to the borrower. Delayed, still-open loans at minute 60 are excluded from realized shortfall.
+
+**Endogenous exit.** After the last wave at minute $t$, compute new fees marked at that minute's external prices less incremental discrete LVR across all LPs. Starting at minute five, if the sum over the last five completed minutes falls below −1 bp of initial LP capital, burn 40% of every position once. The rule pools LP signals across both assets. It is a stylized common withdrawal shock with endogenous timing. Principal and collected fees remain in separate token balances at terminal marks. Only remaining liquidity earns future fees and LVR. An exit triggered by the shock at minute 40 can affect trading from minute 41 onward. Flight contrasts compare assigning the rule to all paths, including those that never exit. They avoid conditioning on an outcome caused by the policy.
+
+**Computation.** Bulk simulations use 32 significant decimal digits, 64 batch bisections and a relative inward offset of $10^{-22}$ for continuous order sizes. Numerical unit tests use 72 digits, 100 bisections and $10^{-50}$. Tick roots are cached separately by precision. A descending critical-price index skips accounts that must be healthy at the lower of the two marks. Matched cells reuse order execution only at identical minute, asset, depth and root within the same seed, policy and scenario. Reference tests replay a subset without caching at full precision. Inference converts endpoints to float64. Path archives quantize prices to five decimals and deficits to cents only for display.
+
+**Inference.** Each interval below reports mean [2.5th, 97.5th percentiles] from 5,000 seed bootstrap replicates. A multinomial weight vector resamples 100 paths with replacement and is shared across cells. For paired effects form treatment minus baseline within seed before resampling. For each metric we also test zero paired effect by independently flipping the signs of the 100 differences 9,999 times. Compare absolute sums with a relative tie tolerance of $10^{-12}$, adding one to numerator and denominator. The sign-flip reference assumes exchangeable signs under the null. The common NumPy generator seed is 20261225. Apply Holm step-down correction within each metric and fixed treatment stratum over six policy pairs, three oracle pairs, or four policy-specific flight effects. Intervals are pointwise. Multiplicity across endpoints and scenarios remains exploratory. Zero observed losses yield degenerate bootstrap intervals and do not bound unobserved tail risk.
+
+[Full cell estimates](reports/summary.csv) · [All paired tests](reports/paired.csv) · [Path endpoints](reports/runs.csv)
+
+## Results
 
 <!-- simulation -->
 
-| Scenario | Policy | LP excess (bp) | LP NAV (%) | Execution cost (bp) | MEV (USD) | Sandwich (USD) | Closures | Shortfall (USD) |
-|---|---|---|---|---|---|---|---|---|
-| Jump | Static | 6.67 | -2.95 | 95.07 | 19,507.52 | 4,333.99 | 32.67 | 0.00 |
-| Jump | Adaptive | 19.81 | -2.82 | 90.20 | 9,546.88 | 44.06 | 27.25 | 0.00 |
-| Jump | Directional | 15.00 | -2.87 | 81.66 | 10,444.21 | 1,256.59 | 28.83 | 0.00 |
-| Jump | Batch | -16.63 | -3.18 | 16.88 | 15,185.93 | 0.00 | 32.67 | 0.00 |
-| Crash | Static | 2.15 | -22.35 | 107.06 | 21,015.67 | 6,014.21 | 282.75 | 0.00 |
-| Crash | Adaptive | 24.48 | -22.12 | 115.41 | 10,915.80 | 95.83 | 279.67 | 0.00 |
-| Crash | Directional | 16.91 | -22.20 | 103.85 | 12,433.41 | 2,235.59 | 280.08 | 0.00 |
-| Crash | Batch | -15.90 | -22.53 | 22.78 | 15,005.96 | 0.00 | 282.75 | 0.00 |
+### Fixed LPs and spot eligibility
+
+| Scenario | Policy | LP excess (bp) | Execution cost (bp) | MEV (USD) | Shortfall (USD) |
+|---|---|---|---|---|---|
+| Jump | Static | 4.75 [0.67, 8.46] | 95.24 [94.48, 95.98] | 20,817.62 [18,352.49, 23,541.59] | 0.00 [0.00, 0.00] |
+| Jump | Adaptive | 19.44 [17.49, 21.18] | 92.99 [90.05, 96.09] | 10,585.11 [8,909.51, 12,437.73] | 0.00 [0.00, 0.00] |
+| Jump | Directional | 14.27 [11.43, 16.81] | 83.19 [82.09, 84.27] | 11,504.57 [9,770.94, 13,457.29] | 0.00 [0.00, 0.00] |
+| Jump | Batch | -18.14 [-22.08, -14.61] | 17.60 [17.16, 18.02] | 16,506.20 [14,077.35, 19,180.16] | 0.00 [0.00, 0.00] |
+| Crash | Static | -1.13 [-4.29, 1.71] | 108.79 [108.02, 109.55] | 23,478.54 [21,482.38, 25,750.79] | 0.00 [0.00, 0.00] |
+| Crash | Adaptive | 23.23 [21.45, 24.78] | 119.81 [117.25, 122.46] | 13,117.73 [11,741.17, 14,678.69] | 0.00 [0.00, 0.00] |
+| Crash | Directional | 14.94 [12.45, 17.20] | 106.20 [105.00, 107.36] | 14,270.91 [12,837.35, 15,928.53] | 0.00 [0.00, 0.00] |
+| Crash | Batch | -18.90 [-22.07, -16.09] | 24.25 [23.64, 24.85] | 17,426.33 [15,430.72, 19,672.50] | 0.00 [0.00, 0.00] |
+| Extreme | Static | -177.98 [-182.92, -173.72] | 163.36 [161.72, 164.99] | 101,744.39 [99,314.51, 104,250.28] | 21,187.75 [19,626.60, 22,746.69] |
+| Extreme | Adaptive | -45.52 [-50.07, -41.61] | 243.91 [240.71, 247.09] | 81,250.11 [79,500.05, 83,104.45] | 22,189.24 [20,765.29, 23,596.60] |
+| Extreme | Directional | -127.04 [-131.61, -123.12] | 185.78 [183.93, 187.57] | 89,491.53 [87,553.69, 91,556.46] | 22,377.26 [20,889.29, 23,839.19] |
+| Extreme | Batch | -203.92 [-208.91, -199.62] | 64.78 [63.05, 66.52] | 89,356.44 [87,002.39, 91,792.59] | 21,218.50 [19,661.47, 22,782.16] |
+
+### Oracle and flight ablations · Static fee
+
+| Scenario | Oracle | LP rule | Shortfall (USD) | Secondary closures | Externally healthy closures | Exit probability |
+|---|---|---|---|---|---|---|
+| Crash | Spot | Fixed | 0.00 [0.00, 0.00] | 74.47 [72.74, 76.30] | 56.46 [54.24, 58.81] | 0.00 [0.00, 0.00] |
+| Crash | Spot | Flight | 0.00 [0.00, 0.00] | 94.50 [90.21, 98.96] | 79.15 [73.85, 84.46] | 0.69 [0.60, 0.78] |
+| Crash | TWAP5 | Fixed | 0.00 [0.00, 0.00] | 0.00 [0.00, 0.00] | 2.05 [1.56, 2.60] | 0.00 [0.00, 0.00] |
+| Crash | TWAP5 | Flight | 0.00 [0.00, 0.00] | 0.00 [0.00, 0.00] | 3.33 [2.56, 4.18] | 0.69 [0.60, 0.78] |
+| Crash | TWAP15 | Fixed | 0.06 [0.00, 0.19] | 0.00 [0.00, 0.00] | 0.70 [0.26, 1.30] | 0.00 [0.00, 0.00] |
+| Crash | TWAP15 | Flight | 0.00 [0.00, 0.00] | 0.00 [0.00, 0.00] | 0.68 [0.25, 1.27] | 0.69 [0.60, 0.78] |
+| Extreme | Spot | Fixed | 21,187.75 [19,626.60, 22,746.69] | 154.80 [150.03, 159.80] | 151.41 [146.51, 156.65] | 0.00 [0.00, 0.00] |
+| Extreme | Spot | Flight | 17,307.17 [15,010.87, 19,552.63] | 202.11 [185.80, 219.13] | 199.29 [182.94, 216.54] | 1.00 [1.00, 1.00] |
+| Extreme | TWAP5 | Fixed | 14,305.36 [13,604.55, 15,032.25] | 0.00 [0.00, 0.00] | 10.24 [8.50, 12.10] | 0.00 [0.00, 0.00] |
+| Extreme | TWAP5 | Flight | 17,098.51 [16,256.71, 17,970.66] | 0.00 [0.00, 0.00] | 15.99 [13.50, 18.68] | 1.00 [1.00, 1.00] |
+| Extreme | TWAP15 | Fixed | 21,508.53 [20,517.77, 22,481.99] | 0.00 [0.00, 0.00] | 0.52 [0.11, 1.10] | 0.00 [0.00, 0.00] |
+| Extreme | TWAP15 | Flight | 22,457.35 [21,398.89, 23,480.13] | 0.00 [0.00, 0.00] | 0.47 [0.09, 1.01] | 1.00 [1.00, 1.00] |
+
+### Matched policy contrasts · Extreme, spot, fixed LPs
+
+| Treatment minus baseline | Endpoint | Mean difference [95% CI] | Holm p |
+|---|---|---|---|
+| Adaptive − Static | MEV (USD) | -20,494.28 [-21,822.92, -19,221.57] | 0.0006 |
+| Adaptive − Static | Shortfall (USD) | 1,001.49 [230.43, 1,772.66] | 0.0702 |
+| Directional − Static | MEV (USD) | -12,252.86 [-13,347.91, -11,201.32] | 0.0006 |
+| Directional − Static | Shortfall (USD) | 1,189.51 [226.26, 2,126.09] | 0.0702 |
+| Batch − Static | MEV (USD) | -12,387.95 [-12,672.03, -11,994.40] | 0.0006 |
+| Batch − Static | Shortfall (USD) | 30.75 [-9.48, 97.34] | 0.9868 |
+| Directional − Adaptive | MEV (USD) | 8,241.42 [7,488.84, 8,996.20] | 0.0006 |
+| Directional − Adaptive | Shortfall (USD) | 188.03 [-736.71, 1,060.24] | 0.9868 |
+| Batch − Adaptive | MEV (USD) | 8,106.34 [6,855.06, 9,404.33] | 0.0006 |
+| Batch − Adaptive | Shortfall (USD) | -970.74 [-1,733.48, -204.56] | 0.0702 |
+| Batch − Directional | MEV (USD) | -135.08 [-1,160.55, 923.34] | 0.8091 |
+| Batch − Directional | Shortfall (USD) | -1,158.76 [-2,093.74, -191.23] | 0.0702 |
+
+### Paired effect of enabling LP flight · Extreme
+
+| Oracle | Policy | Shortfall change (USD) [95% CI] | Holm p |
+|---|---|---|---|
+| Spot | Static | -3,880.58 [-6,015.39, -1,830.25] | 0.0024 |
+| Spot | Adaptive | -742.49 [-1,641.03, -27.66] | 0.1260 |
+| Spot | Directional | -1,113.29 [-2,283.26, -116.12] | 0.0844 |
+| Spot | Batch | -11,608.12 [-14,181.71, -9,011.27] | 0.0004 |
+| TWAP5 | Static | 2,793.15 [2,583.24, 2,996.57] | 0.0004 |
+| TWAP5 | Adaptive | 2,717.62 [2,556.50, 2,872.03] | 0.0004 |
+| TWAP5 | Directional | 2,842.79 [2,652.69, 3,029.91] | 0.0004 |
+| TWAP5 | Batch | 2,917.07 [2,680.24, 3,140.04] | 0.0004 |
+| TWAP15 | Static | 948.82 [835.62, 1,057.39] | 0.0004 |
+| TWAP15 | Adaptive | 1,204.93 [1,124.91, 1,283.63] | 0.0004 |
+| TWAP15 | Directional | 1,105.27 [1,013.97, 1,190.52] | 0.0004 |
+| TWAP15 | Batch | 638.49 [517.38, 761.69] | 0.0004 |
 
 <!-- simulation -->
 
 ![Policy comparisons](reports/figures/welfare.svg)
 
-![Feedback within a minute](reports/figures/spiral.svg)
+![Oracle paths in the extreme shock](reports/figures/spiral.svg)
 
-At minute 37 on crash seed 3 under Static, the cumulative liquidation count moves from 140 to 161 on the first wave and reaches 180 by wave seven. ETH spot falls from 0.73883 to 0.72740 while its external mark stays at 0.74105. Thus 19 additional accounts fail during repricing. Zero shortfall throughout the sampled paths reflects collateral buffers and immediate settlement. A separate underwater unit test exercises loss realization.
+![Oracle and withdrawal effects](reports/figures/ablation.svg)
 
 ## Equilibrium interpretation and recommendation
 
 At given depths and exogenous demand, a competitive arbitrageur's marginal profit vanishes at the fee boundary. Searcher competition can transfer gross rents to validators. LP participation requires expected fee income to cover LVR plus opportunity cost, and a trader with elastic demand trades only while surplus covers execution costs. Increasing the fee widens the no-trade region, reduces some adverse flow and can worsen immediacy. Batch crossing reduces AMM volume and therefore fee income. An LP exit response could amplify forced-sale impact. Endogenous entry, demand elasticity and a long-run fixed point are unidentified here.
 
-For a concrete decision rule, minimize worst-scenario mean MEV across the four candidates subject to nonnegative mean LP excess and mean execution cost below 120 bp in each scenario. Adaptive wins. Tightening the cap to 105 bp selects Directional. Batch minimizes mean execution costs but fails the LP constraint, so an auction designer would need to evaluate LP compensation. These are ex post choices under illustrative thresholds. Twelve paths give limited tail coverage and do not establish a universal optimum.
+**Fee choice.** With fixed depth and spot eligibility, Adaptive minimizes mean MEV in all three scenarios. In Extreme its reduction relative to Static is 20,494 USD (Holm p = 0.0006), while execution costs reach 244 bp and LP excess remains negative. The 1,001 USD increase in shortfall has a positive pointwise bootstrap interval but a Holm-adjusted p of 0.0702. The tests answer different multiplicity questions. At a 5% family threshold we cannot rank these two policies on shortfall. If mean LP excess must be nonnegative and mean trading costs below 110 bp in Jump and Crash, only Directional satisfies both constraints in these cells. No candidate meets the LP constraint under Extreme with fixed LPs and spot eligibility.
+
+**Oracle choice.** For Static and fixed LPs in Extreme, a five-minute window cuts externally healthy closures from 151.41 to 10.24 per path. The paired mean shortfall change versus Spot is −6,882 USD [−8,143, −5,541], Holm p = 0.0003. Extending to 15 minutes nearly eliminates those closures but gives a shortfall change versus Spot of +321 USD [−1,085, +1,798], Holm p = 0.6821. Five minutes offers a compromise for this shock timing. Because the rule freezes eligibility, the comparison includes both smoothing and the absence of intraminute oracle updates.
+
+**Flight changes the timing of risk.** In Crash under Static and Spot, mean secondary closures rise from 74.47 to 94.50 with flight, yet both arms realize zero losses. In Extreme, the same treatment raises secondary closures from 154.80 to 202.11 while lowering average shortfall by 3,881 USD. The archived paths show that an average of 241.96 accounts have already closed before minute 40 with flight versus 199.49 without it. Earlier sales reduce exposure to the discontinuity at the expense of earlier borrower exits. With frozen five-minute eligibility, enabling flight instead increases Extreme losses by 2,718–2,917 USD across policies. An evaluation focused solely on deficits would miss this distributional tradeoff.
+
+The comparison is conditional on synthetic, inelastic demand, fixed initial leverage draws and immediate backstop execution. The scenarios share pilot seeds and do not constitute an out-of-sample validation. No empirical failure probabilities or population-level optimal fee are inferred.
 
 ## References
 

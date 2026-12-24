@@ -1,5 +1,7 @@
 """Continuous sandwich sizing across initialized ticks using rational pieces."""
 
+from decimal import getcontext
+
 from dataclasses import dataclass
 from src.amm import D, ZERO, ONE
 
@@ -46,7 +48,7 @@ def roots(poly, left, right):
         sign = evaluate(poly, lo) > 0
         if sign == (evaluate(poly, hi) > 0):
             continue
-        for _ in range(195):
+        for _ in range(min(195, getcontext().prec * 3)):
             mid = (lo + hi) / 2
             if (evaluate(poly, mid) > 0) == sign:
                 lo = mid

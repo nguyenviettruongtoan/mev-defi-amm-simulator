@@ -1,52 +1,103 @@
-<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Liquidity lab · Systemic risk</title>
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liquidity lab · MEV &amp; systemic risk</title>
 <style>
-body{background:#f2f5fa;color:#132948;font:16px system-ui;margin:3vw auto;padding:0 4vw;max-width:1400px}
-h1{font-size:clamp(28px,4vw,50px);letter-spacing:-.045em;margin:.2em 0}
-p{color:#506078}nav,label{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-select{font:inherit;padding:8px;background:white;border:1px solid #b4c1d2;border-radius:6px;color:inherit}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:18px;margin-top:20px}
-section{min-width:0;background:white;border:1px solid #dde6ee;border-radius:14px;padding:16px}
-h2{font-size:18px;margin:0 0 10px}article{height:320px}
+*{box-sizing:border-box}
+body{margin:0 auto;background:#f2f5f7;color:#142942;font:15px system-ui;max-width:1500px;padding:3vw}
+header{border-top:4px solid #00846b;padding:22px 0}
+h1{margin:0;font-size:clamp(28px,4vw,52px);letter-spacing:-.05em}
+p{margin:.6rem 0;color:#4c6275}nav, label{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+nav{margin:0 0 18px}label{font-weight:600;font-size:14px}
+select{font:inherit;color:#143357;border:1px solid #b9c9d2;background:white;border-radius:7px;padding:8px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));gap:16px}
+section{min-width:0;background:white;border:1px solid #d5e1e8;border-radius:14px;padding:18px}
+h2{font-size:18px;margin:0 0 10px;letter-spacing:-.02em}
+article,#compare{height:310px}#status{color:#805010}
 </style>
-<script>__PLOTLY__</script>
-<h1>Liquidity & systemic risk</h1>
-<p>Two collateral markets · 400 borrowers · 60 one-minute intervals · normalized USD prices</p>
-<nav><label>Scenario<select id="scenario"><option>Crash</option><option>Jump</option></select></label>
-<label>Path seed<select id="seed"></select></label>
-<label>Mechanism<select id="policy"></select></label></nav>
+<header><h1>Liquidity &amp; systemic risk</h1>
+<p>100 matched paths per treatment · 400 borrowers · 60 minutes · USD at normalized initial prices</p></header>
+<nav>
+<label>Scenario<select id="scenario"><option>Jump</option><option value="Crash">Crash −40%</option><option selected value="Extreme">Extreme −60%</option></select></label>
+<label>Oracle<select id="oracle"><option>Spot</option><option value="TWAP5">TWAP 5 min</option><option value="TWAP15">TWAP 15 min</option></select></label>
+<label>LP flight<select id="flight"><option value="0">Off</option><option value="1">Endogenous</option></select></label>
+<label>Mechanism<select id="policy"></select></label>
+<label>Seed<select id="seed"></select></label>
+</nav>
+<p id="status" role="status"></p>
 <main>
-<section><h2>Liquidation spiral · ETH</h2><article id="price"></article></section>
-<section><h2>Borrower exits & cumulative shortfall</h2><article id="risk"></article></section>
-<section><h2>Mechanism means · all 12 paths</h2><select aria-label="Metric" id="metric"></select><article id="compare"></article></section>
-<section><h2>ETH liquidity by tick</h2><p>Dashed line marks the final spot tick.</p><article id="depth"></article></section>
+<section><h2>Mechanism means · 95% bootstrap intervals</h2>
+<select aria-label="Metric" id="metric"></select>
+__PLOT__
+</section>
+<section><h2>Liquidation spiral · ETH</h2><p>Vertical moves show successive waves within a minute.</p><article id="price"></article></section>
+<section><h2>Borrower exits &amp; cumulative shortfall</h2><article id="risk"></article></section>
+<section><h2>ETH depth by tick</h2><p>Opening and final liquidity. Dashed line marks the last spot tick.</p><article id="depth"></article></section>
 </main>
 <script>
-const data=__DATA__, el=id=>document.getElementById(id);
-const options=(id,items)=>items.forEach(([k,label])=>el(id).add(new Option(label,k)));
-options("seed",Array.from({length:12},(_,i)=>[i,i]));
-el("seed").value=3;
-options("policy",[...new Set(data.summary.map(r=>r.policy))].map(k=>[k,k]));
+const el=id=>document.getElementById(id);
+const value=id=>el(id).value;
+const options=(id,items)=>items.forEach(([key,label])=>el(id).add(new Option(label,key)));
+const data=__DATA__;
 options("metric",Object.entries(data.metrics));
+options("policy",data.policies.map(p=>[p,p]));
+options("seed",Array.from({length:100},(_,i)=>[i,i]));
+el("seed").value="3";
+el("metric").value="debt";
 function plot(id,traces,extra={}){
- Plotly.react(id,traces,{margin:{l:64,t:12,b:55,r:55},font:{family:"system-ui",color:"#314760"},
- legend:{orientation:"h",y:-.22},colorway:data.colors,...extra},{responsive:true,displaylogo:false});
+ return Plotly.react(id,traces,{margin:{l:70,t:16,b:72,r:60},font:{family:"system-ui",color:"#314760"},
+ legend:{orientation:"h",y:-.25},colorway:data.colors,...extra},{responsive:true,displaylogo:false});
 }
-function draw(){
- const scenario=el("scenario").value, metric=el("metric").value;
- const rows=data.waves.filter(r=>r.scenario===scenario && r.policy===el("policy").value && r.seed===+el("seed").value);
- const trace=(key,name)=>({x:rows.map(r=>r.minute),y:rows.map(r=>r[key]),name,mode:"lines+markers",marker:{size:4},
- customdata:rows.map(r=>r.wave),hovertemplate:"Minute %{x} · wave %{customdata}<br>%{y:.5f}"});
- plot("price",[trace("external","External"),trace("spot","AMM")],{xaxis:{title:"Minute"}});
- plot("risk",[trace("closed","Closed"),{...trace("debt","Shortfall ($)"),yaxis:"y2"}],
+async function unzip(bytes){
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+ return new Response(stream).json();
+}
+const preview=unzip(Uint8Array.from(atob("__PREVIEW__"),c=>c.charCodeAt(0)));
+const cache=new Map();
+async function load(scenario){
+ const base=location.protocol==="file:"?"https://raw.githubusercontent.com/nvttlearncode/mev-defi-amm-simulator/main/reports/":"";
+ const response=await fetch(base+scenario+".json.gz");
+ if(!response.ok)throw Error(response.status);
+ const bytes=new Uint8Array(await response.arrayBuffer());
+ return bytes[0]===31?unzip(bytes):JSON.parse(new TextDecoder().decode(bytes));
+}
+let revision=0;
+async function draw(){
+ const current=++revision;
+ const scenario=value("scenario"), seed=value("seed"), metric=value("metric");
+ const config=[value("oracle"),value("flight")];
+ const means=data.policies.map(policy=>data.summary[[scenario,...config,policy].join("/")][metric]);
+ plot("compare",[{type:"bar",x:data.policies,y:means.map(m=>m[0]),marker:{color:data.colors},
+ error_y:{type:"data",symmetric:false,array:means.map(m=>m[2]-m[0]),arrayminus:means.map(m=>m[0]-m[1])},
+ customdata:means,hovertemplate:"%{x}<br>%{y:,.4f} [%{customdata[1]:,.4f}, %{customdata[2]:,.4f}]<extra></extra>"}]);
+ const key=[seed,value("policy"),...config].join("/");
+ el("status").textContent="Loading path…";
+ let rows;
+ try{
+   if(seed==="3")rows=(await preview)[scenario+"/"+key];
+   else{
+     if(!cache.has(scenario))cache.set(scenario,load(scenario));
+     rows=(await cache.get(scenario))[key];
+   }
+ }catch(error){
+   cache.delete(scenario);
+   if(current!==revision)return;
+   if(seed!=="3"){el("seed").value="3";await draw();}
+   el("status").textContent="Path archive unavailable. Use seed 3 in a current browser or serve reports over HTTP.";
+   return;
+ }
+ if(current!==revision)return;
+ el("status").textContent="";
+ const trace=(index,name,scale=1)=>({x:rows.map(r=>r[0]),y:rows.map(r=>r[index]/scale),name,mode:"lines+markers",marker:{size:4},
+ customdata:rows.map(r=>r[1]),hovertemplate:"Minute %{x} · wave %{customdata}<br>%{y:,.5f}"});
+ plot("price",[trace(2,"External",1e5),trace(3,"AMM",1e5),trace(4,"Oracle",1e5)],{xaxis:{title:"Minute"}});
+ plot("risk",[trace(6,"Closed"),{...trace(7,"Shortfall ($)",100),yaxis:"y2"}],
  {yaxis2:{overlaying:"y",side:"right",rangemode:"tozero"},xaxis:{title:"Minute"}});
- const means=data.summary.filter(r=>r.scenario===scenario);
- plot("compare",[{type:"bar",x:means.map(r=>r.policy),y:means.map(r=>r[metric]),marker:{color:data.colors}}]);
  const ticks=[...new Set(data.bands.flatMap(([a,b])=>[a,b]))].sort((a,b)=>a-b);
- const spot=Math.floor(Math.log(rows.at(-1).spot)/Math.log(1.0001));
- plot("depth",[{x:ticks,y:ticks.map(t=>data.bands.reduce((sum,[a,b,L])=>sum+(a<=t&&t<b?L:0),0)),
- mode:"lines",line:{shape:"hv"},fill:"tozeroy",name:"Liquidity"}],
+ const spot=Math.floor(Math.log(rows.at(-1)[3]/1e5)/Math.log(1.0001));
+ const depth=(factor,name)=>({x:ticks,y:ticks.map(t=>data.bands.reduce((sum,[a,b,L])=>sum+(a<=t&&t<b?L*factor:0),0)),
+ mode:"lines",line:{shape:"hv"},fill:"tozeroy",name});
+ plot("depth",[depth(rows[0][5]/data.bands[0][2],"Open"),depth(rows[0][5]/data.bands[0][2]*(data.exits[[scenario,...config,value("policy")].join("/")][+seed]==="1"?0.6:1),"Close")],
  {xaxis:{title:"Tick"},shapes:[{type:"line",x0:spot,x1:spot,yref:"paper",y0:0,y1:1,line:{dash:"dash",color:"#c35722"}}]});
 }
 document.querySelectorAll("select").forEach(s=>s.onchange=draw);

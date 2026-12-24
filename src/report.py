@@ -1,117 +1,242 @@
-"""Rebuild the complete experiment, figures and embedded paper table."""
+"""Rebuild the balanced panel, statistical comparisons, paper and dashboard."""
 
-import csv
+import base64
+import gzip
 import json
 from pathlib import Path
-from statistics import mean
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from plotly.offline import get_plotlyjs
-from src.simulation import POLICIES, SCENARIOS, BANDS, generate
+from plotly.io import to_html
 
-OUT = Path("reports")
-METRICS = {
-    "net_bp": "LP excess (bp)",
-    "nav_pct": "LP NAV (%)",
-    "slip_bp": "Execution cost (bp)",
-    "mev": "MEV (USD)",
-    "sandwich": "Sandwich (USD)",
-    "closed": "Closures",
-    "debt": "Shortfall (USD)",
-}
+from src.experiment import ORACLES
+from src.inference import METRICS, OUT, cell, infer, read
+from src.simulation import BANDS, POLICIES, SCENARIOS, generate
+
 COLORS = ["#2353ac", "#00846b", "#c35722", "#8454bb"]
+FIGURES = OUT / "figures"
 
 
-def read(name):
-    with (OUT / f"{name}.csv").open() as file:
-        return [
-            {k: v if k in ("scenario", "policy", "lp") else float(v) for k, v in row.items()}
-            for row in csv.DictReader(file)
-        ]
+def save(fig, name):
+    fig.savefig(FIGURES / f"{name}.svg", metadata={"Date": None})
+    plt.close(fig)
 
 
-def render():
-    runs, waves = read("runs"), read("waves")
-    summary = []
-    for scenario in SCENARIOS:
-        for policy in POLICIES:
-            rows = [
-                r for r in runs if r["scenario"] == scenario and r["policy"] == policy
-            ]
-            summary.append(
-                dict(
-                    scenario=scenario,
-                    policy=policy,
-                    **{key: mean(r[key] for r in rows) for key in METRICS},
-                )
-            )
-    table = [
-        "| Scenario | Policy | " + " | ".join(METRICS.values()) + " |",
-        "|" + "---|" * (2 + len(METRICS)),
-    ]
-    for row in summary:
-        table.append(
-            f"| {row['scenario']} | {row['policy']} | "
-            + " | ".join(f"{row[k]:,.2f}" for k in METRICS)
-            + " |"
-        )
-    paper = Path("PAPER.md")
-    marker = "<!-- simulation -->"
-    before, _, after = paper.read_text().split(marker)
-    paper.write_text(marker.join([before, "\n\n" + "\n".join(table) + "\n\n", after]))
-    figures = OUT / "figures"
-    figures.mkdir(exist_ok=True)
+def panels(summary):
+    plt.rcParams.update(
+        {
+            "svg.hashsalt": "liquidity-v2",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.titleweight": "bold",
+            "axes.titlelocation": "left",
+        }
+    )
+    FIGURES.mkdir(exist_ok=True)
     fig, axes = plt.subplots(2, 3, figsize=(14, 7), layout="constrained")
     for ax, key in zip(
-        axes.flat, ["net_bp", "slip_bp", "mev", "sandwich", "closed", "nav_pct"]
+        axes.flat, ["net_bp", "slip_bp", "mev", "debt", "secondary", "healthy"]
     ):
         for i, policy in enumerate(POLICIES):
-            values = [r[key] for r in summary if r["policy"] == policy]
-            ax.bar(
-                [j + i * 0.2 - 0.3 for j in (0, 1)],
-                values,
-                width=0.18,
-                color=COLORS[i],
-                label=policy,
-            )
-        ax.set_xticks([0, 1], SCENARIOS)
+            for j, scenario in enumerate(SCENARIOS):
+                avg, lo, hi = summary[scenario, "Spot", 0, policy][key]
+                ax.errorbar(
+                    j + (i - 1.5) * 0.15,
+                    avg,
+                    yerr=[[avg - lo], [hi - avg]],
+                    fmt="o",
+                    capsize=3,
+                    color=COLORS[i],
+                    label=policy if j == 0 else None,
+                )
+        ax.set_xticks(range(3), SCENARIOS)
         ax.set_title(METRICS[key])
         ax.axhline(0, color="#425268", lw=0.6)
     axes[0, 0].legend(fontsize=8)
-    fig.savefig(figures / "welfare.svg")
-    plt.close(fig)
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout="constrained")
-    group = [w for w in waves if w["scenario"] == "Crash" and w["seed"] == 3]
-    for policy, color in zip(POLICIES, COLORS):
-        rows = [w for w in group if w["policy"] == policy]
-        axes[0].plot(
-            [r["minute"] for r in rows],
-            [r["closed"] for r in rows],
-            label=policy,
-            color=color,
-        )
-        rows = [r for r in rows if r["minute"] == 37]
-        axes[1].plot(
-            [r["wave"] for r in rows], [r["spot"] for r in rows], "o-", color=color
-        )
-    axes[0].legend()
-    axes[0].set(xlabel="Minute", ylabel="Cumulative closed accounts")
-    axes[1].set(xlabel="Wave at minute 37", ylabel="ETH spot (USD)")
-    fig.suptitle("Crash · seed 3")
-    fig.savefig(figures / "spiral.svg")
-    plt.close(fig)
-    data = dict(
-        summary=summary, waves=waves, bands=BANDS, metrics=METRICS, colors=COLORS
+    fig.suptitle("Spot oracle · fixed liquidity · means and 95% bootstrap intervals")
+    save(fig, "welfare")
+    fig, axes = plt.subplots(2, 3, figsize=(14, 7), layout="constrained")
+    for ax, (scenario, key) in zip(
+        axes.flat,
+        [(s, k) for s in SCENARIOS[1:] for k in ("debt", "secondary", "healthy")],
+    ):
+        for i, policy in enumerate(POLICIES):
+            for j, oracle in enumerate(ORACLES):
+                values = [summary[scenario, oracle, f, policy][key][0] for f in (0, 1)]
+                x = j + (i - 1.5) * 0.17
+                ax.plot([x - 0.04, x + 0.04], values, color=COLORS[i], lw=1.5)
+                ax.scatter(
+                    x - 0.04,
+                    values[0],
+                    edgecolors=COLORS[i],
+                    facecolors="white",
+                    label=policy if j == 0 else None,
+                )
+                ax.scatter(x + 0.04, values[1], color=COLORS[i])
+        ax.set_xticks(range(3), ORACLES)
+        ax.set_title(f"{scenario} · {METRICS[key]}", fontsize=11)
+    axes[0, 0].legend(fontsize=8)
+    fig.suptitle(
+        "Oracle lag and liquidity withdrawal · open = fixed LPs, filled = flight enabled"
     )
-    html = (
+    save(fig, "ablation")
+    waves = read("waves")
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
+    for oracle, color in zip(ORACLES, COLORS):
+        rows = [w for w in waves if cell(w) == ("Extreme", oracle, 1, "Static")]
+        for ax, key in zip(axes, ["spot", "closed", "debt"]):
+            ax.plot(
+                [int(r["minute"]) for r in rows],
+                [float(r[key]) for r in rows],
+                label=oracle,
+                color=color,
+            )
+    for ax, title in zip(
+        axes, ["ETH spot (USD)", "Cumulative closures", "Realized shortfall (USD)"]
+    ):
+        ax.set(xlabel="Minute", title=title)
+    axes[0].legend()
+    fig.suptitle("Extreme · Static · LP flight enabled · seed 3")
+    save(fig, "spiral")
+
+
+def dashboard(summary):
+    def key(c):
+        return "/".join(map(str, c))
+
+    preview = {}
+    for scenario in SCENARIOS:
+        paths = json.loads(gzip.decompress((OUT / f"{scenario}.json.gz").read_bytes()))
+        preview.update(
+            {scenario + "/" + k: v for k, v in paths.items() if k.startswith("3/")}
+        )
+    packed = gzip.compress(json.dumps(preview, separators=(",", ":")).encode(), mtime=0)
+    exits = {key(c): ["0"] * 100 for c in summary}
+    for r in read("runs"):
+        exits[key(cell(r))][int(r["seed"])] = r["exited"]
+    data = dict(
+        metrics=METRICS,
+        colors=COLORS,
+        bands=BANDS,
+        policies=POLICIES,
+        exits={k: "".join(v) for k, v in exits.items()},
+        summary={
+            key(c): {
+                metric: [round(x, 7) for x in triple]
+                for metric, triple in stats.items()
+            }
+            for c, stats in summary.items()
+        },
+    )
+    plot = to_html(
+        {"data": [], "layout": {"template": None}},
+        include_plotlyjs="cdn",
+        full_html=False,
+        div_id="compare",
+        default_height="310px",
+        config={"displaylogo": False},
+    )
+    page = (
         Path("src/dashboard.html")
         .read_text()
-        .replace("__PLOTLY__", get_plotlyjs())
-        .replace("__DATA__", json.dumps(data))
+        .replace("__PLOT__", plot)
+        .replace("__DATA__", json.dumps(data, separators=(",", ":")))
+        .replace("__PREVIEW__", base64.b64encode(packed).decode())
     )
-    (OUT / "dashboard.html").write_text(html)
+    if len(page.encode()) >= 300000:
+        raise ValueError("dashboard exceeds byte budget")
+    (OUT / "dashboard.html").write_text(page)
+
+
+def paper(summary, tests):
+    def fmt(triple):
+        avg, low, high = triple
+        return f"{avg:,.2f} [{low:,.2f}, {high:,.2f}]"
+
+    lines = []
+
+    def table(header, rows):
+        lines.extend(["| " + " | ".join(header) + " |", "|" + "---|" * len(header)])
+        lines.extend("| " + " | ".join(row) + " |" for row in rows)
+        lines.append("")
+
+    lines.extend(["### Fixed LPs and spot eligibility", ""])
+    keys = ["net_bp", "slip_bp", "mev", "debt"]
+    table(
+        ["Scenario", "Policy"] + [METRICS[k] for k in keys],
+        [
+            [s, p] + [fmt(summary[s, "Spot", 0, p][k]) for k in keys]
+            for s in SCENARIOS
+            for p in POLICIES
+        ],
+    )
+    lines.extend(["### Oracle and flight ablations · Static fee", ""])
+    table(
+        [
+            "Scenario",
+            "Oracle",
+            "LP rule",
+            "Shortfall (USD)",
+            "Secondary closures",
+            "Externally healthy closures",
+            "Exit probability",
+        ],
+        [
+            [s, o, ("Flight" if f else "Fixed")]
+            + [
+                fmt(summary[s, o, f, "Static"][k])
+                for k in ("debt", "secondary", "healthy", "exited")
+            ]
+            for s in SCENARIOS[1:]
+            for o in ORACLES
+            for f in (0, 1)
+        ],
+    )
+    lines.extend(["### Matched policy contrasts · Extreme, spot, fixed LPs", ""])
+    table(
+        ["Treatment minus baseline", "Endpoint", "Mean difference [95% CI]", "Holm p"],
+        [
+            [
+                r["treatment"].split("/")[-1] + " − " + r["baseline"].split("/")[-1],
+                METRICS[r["metric"]],
+                fmt((r["delta"], r["low"], r["high"])),
+                f"{r['p_holm']:.4f}",
+            ]
+            for r in tests
+            if r["family"] == "policy"
+            and r["scenario"] == "Extreme"
+            and r["baseline"].startswith("Spot/0/")
+            and r["metric"] in ("debt", "mev")
+        ],
+    )
+    lines.extend(["### Paired effect of enabling LP flight · Extreme", ""])
+    table(
+        ["Oracle", "Policy", "Shortfall change (USD) [95% CI]", "Holm p"],
+        [
+            [
+                r["baseline"].split("/")[0],
+                r["baseline"].split("/")[-1],
+                fmt((r["delta"], r["low"], r["high"])),
+                f"{r['p_holm']:.4f}",
+            ]
+            for r in tests
+            if r["family"] == "flight"
+            and r["scenario"] == "Extreme"
+            and r["metric"] == "debt"
+        ],
+    )
+    path = Path("PAPER.md")
+    marker = "<!-- simulation -->"
+    before, _, after = path.read_text().split(marker)
+    path.write_text(marker.join([before, "\n\n" + "\n".join(lines) + "\n", after]))
+
+
+def render():
+    summary, tests = infer()
+    panels(summary)
+    dashboard(summary)
+    paper(summary, tests)
 
 
 if __name__ == "__main__":
